@@ -7,9 +7,6 @@
 
 set -ex
 
-timeout 3600 singularity exec docker://brainlife/archive ./archive.py
+export PYTHONUNBUFFERED=1
+timeout 3600 stdbuf -o0 singularity exec docker://brainlife/archive ./archive.py
 echo "done"
-
-
-
-
