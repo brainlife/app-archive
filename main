@@ -8,5 +8,5 @@
 set -ex
 
 export PYTHONUNBUFFERED=1
-timeout 3600 stdbuf -o0 singularity exec docker://brainlife/archive ./archive.py
+timeout 3600 stdbuf -o0 singularity exec docker://brainlife/archive:zarr-s5cmd-v2 ./archive.py
 echo "done"

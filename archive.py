@@ -9,11 +9,15 @@ import base64
 import requests
 from pathlib import Path
 from dateutil import parser
+from zarr_archive import try_archive_zarr
 
 with open("config.json") as config_json:
     config = json.load(config_json)
 
 product = {}
+# A failed retry must not leave a previous success product behind.
+if os.path.exists('product.json'):
+    os.remove('product.json')
 
 def handleXNAT(dataset):
     #decrypt xnat secret
@@ -415,6 +419,14 @@ for dataset in config["datasets"]:
         dataset_id = dataset["dataset"]["_id"]
 
     storage=dataset["storage"]
+
+    # Detect Zarr before remapping S3 inputs to the filesystem mount.
+    # Direct S3 transfers bypass S3FS and report success only after verification.
+    dataset.setdefault("dataset_id", dataset_id)
+    zarr_size = try_archive_zarr(dataset)
+    if zarr_size is not None:
+        product[dataset_id] = {"size": zarr_size}
+        continue
 
     # If dir is an S3 URI (e.g. from a Batch task), remap to the local S3 mount path.
     if dataset["dir"].startswith("s3://"):
