@@ -189,7 +189,7 @@ def archive_s3fs(dataset):
                     for src, relative, size in entries:
                         started = True
                         key = '/'.join(p for p in (name, relative) if p)
-                        if (src is None or relative.endswith('/')) and key and not key.endswith('/'):
+                        if (src is None or (remote and src.endswith('/'))) and key and not key.endswith('/'):
                             key += '/'
                         safe_relative(key)
                         if src is not None:

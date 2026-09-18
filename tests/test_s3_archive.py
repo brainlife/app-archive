@@ -219,6 +219,17 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(archive.archive_s3fs(self.dataset), 0)
         self.assertIn(('test', 'archive/project/dataset/subdir/'), self.s3.data)
 
+    def test_renamed_remote_directory_keeps_its_root_marker(self):
+        self.dataset.update(dir='s3://source/tasks/id',
+                            files=[{'id': 'folder', 'dirname': 'renamed', 'required': True}],
+                            files_override={'folder': 'original'})
+        self.s3.data['source', 'tasks/id/original/'] = b''
+        self.s3.data['source', 'tasks/id/original/data.nii'] = b'image'
+        self.assertEqual(archive.archive_s3fs(self.dataset), 5)
+        self.assertIn(('test', 'archive/project/dataset/renamed/'), self.s3.data)
+        self.assertIn(('test', 'archive/project/dataset/renamed/data.nii'), self.s3.data)
+        self.assertNotIn(('test', 'archive/project/dataset/renamed'), self.s3.data)
+
     def test_large_remote_object_uses_managed_multipart_copy(self):
         self.dataset['dir'] = 's3://source/tasks/ordinary'
         self.s3.data['source', 'tasks/ordinary/large.nii'] = b'large object'

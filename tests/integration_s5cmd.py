@@ -124,11 +124,12 @@ def main():
             # Retry this same ordinary dataset via its explicitly mapped S3 mount.
             env['BRAINLIFE_ARCHIVE_S3FS_BUCKET'] = 'source-test'
             env['BRAINLIFE_ARCHIVE_s3fs'] = str(root / 'mount')
-            for name, value in [('actual [1]*.nii.gz', b'nifti bytes'), ('folder/.hidden', b'hidden'), ('folder/empty/', b'')]:
+            for name, value in [('actual [1]*.nii.gz', b'nifti bytes'), ('folder/', b''), ('folder/.hidden', b'hidden'), ('folder/empty/', b'')]:
                 client.put_object(Bucket='source-test', Key='tasks/ordinary/' + name, Body=value)
             config['dir'] = str(root / 'mount/tasks/ordinary')
             run(config, expected={'ordinary': {'size': 17}})
             assert client.get_object(Bucket='archive-test', Key='archive/project/ordinary/t1.nii.gz')['Body'].read() == b'nifti bytes'
+            assert client.head_object(Bucket='archive-test', Key='archive/project/ordinary/data/')['ContentLength'] == 0
             # Required-file failure must not leave a previous success product.
             config['files'].append({'id': 'required', 'filename': 'absent', 'required': True})
             run(config, success=False)
