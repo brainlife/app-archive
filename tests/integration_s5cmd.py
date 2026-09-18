@@ -89,22 +89,53 @@ def main():
             run(dataset)
             verify('embargoed/project/embargo/')
 
-            # A mixed task runs the legacy handler after the isolated Zarr worker.
+            # Mixed datatypes use the same verified transfer path.
             mixed_zarr = dict(dataset, dataset_id='mixed-zarr')
             mixed_zarr['storage_config'] = {'bucket': 'archive-test',
                                            'prefix': 'embargoed/project/mixed-zarr/'}
             legacy = {'storage': 's3fs', 'project': 'project', 'dataset_id': 'mixed-legacy',
-                      'dir': str(source), 'files': [{'id': 'sidecar', 'filename': 'back`tick.json'}]}
+                      'dir': str(source), 'files': [{'id': 'sidecar', 'filename': 'back`tick.json'}],
+                      'storage_config': {'bucket': 'archive-test', 'prefix': 'archive/project/mixed-legacy/'}}
             env['BRAINLIFE_ARCHIVE_s3fs'] = str(root / 'legacy-mount')
             run([mixed_zarr, legacy], expected={
                 'mixed-zarr': {'size': sum(map(len, files.values()))},
                 'mixed-legacy': {'size': len(files['back`tick.json'])}})
             verify('embargoed/project/mixed-zarr/')
-            assert (root / 'legacy-mount/archive/project/mixed-legacy/back`tick.json').read_bytes() == b'literal'
+            assert client.get_object(Bucket='archive-test', Key='archive/project/mixed-legacy/back`tick.json')['Body'].read() == b'literal'
+
+            # Ordinary datatype: overrides, optional fields, nested directories,
+            # empty folders, and a literal glob in the source name.
+            ordinary = root / 'ordinary'; ordinary.mkdir()
+            (ordinary / 'actual [1]*.nii.gz').write_bytes(b'nifti bytes')
+            (ordinary / 'folder').mkdir()
+            (ordinary / 'folder/.hidden').write_bytes(b'hidden')
+            (ordinary / 'folder/empty').mkdir()
+            config = {'storage': 's3fs', 'project': 'project', 'dataset_id': 'ordinary',
+                      'dir': str(ordinary), 'storage_config': {'bucket': 'archive-test',
+                      'prefix': 'archive/project/ordinary/'},
+                      'files': [{'id': 't1', 'filename': 't1.nii.gz', 'required': True},
+                                {'id': 'folder', 'dirname': 'data', 'required': True},
+                                {'id': 'optional', 'filename': 'absent'}],
+                      'files_override': {'t1': 'actual [1]*.nii.gz', 'folder': 'folder'}}
+            run(config, expected={'ordinary': {'size': 17}})
+            rows = client.list_objects_v2(Bucket='archive-test', Prefix='archive/project/ordinary/')['Contents']
+            assert {o['Key'] for o in rows} == {'archive/project/ordinary/t1.nii.gz',
+                  'archive/project/ordinary/data/.hidden', 'archive/project/ordinary/data/empty/'}
+            # Retry this same ordinary dataset via its explicitly mapped S3 mount.
+            env['BRAINLIFE_ARCHIVE_S3FS_BUCKET'] = 'source-test'
+            env['BRAINLIFE_ARCHIVE_s3fs'] = str(root / 'mount')
+            for name, value in [('actual [1]*.nii.gz', b'nifti bytes'), ('folder/.hidden', b'hidden'), ('folder/empty/', b'')]:
+                client.put_object(Bucket='source-test', Key='tasks/ordinary/' + name, Body=value)
+            config['dir'] = str(root / 'mount/tasks/ordinary')
+            run(config, expected={'ordinary': {'size': 17}})
+            assert client.get_object(Bucket='archive-test', Key='archive/project/ordinary/t1.nii.gz')['Body'].read() == b'nifti bytes'
+            # Required-file failure must not leave a previous success product.
+            config['files'].append({'id': 'required', 'filename': 'absent', 'required': True})
+            run(config, success=False)
 
             dataset['storage_config']['bucket'] = 'nonexistent-bucket'
             run(dataset, success=False)
-            print('PASS: real s5cmd local upload, retry, S3 copy, embargo, mixed legacy/Zarr task, exact contents, and failure/product handling')
+            print('PASS: real s5cmd local upload, retry, S3 copy, embargo, mixed datatypes, legacy overrides, mounted sources, empty directories, exact contents, and failure/product handling')
     finally:
         server.stop()
 

@@ -33,7 +33,7 @@ class LegacyArchiveTests(unittest.TestCase):
         self.block = self.root / 'blocked-sdk'
         self.block.mkdir()
         (self.block / 'boto3.py').write_text('raise AssertionError("Legacy archive imported boto3")\n')
-        self.env.update(PYTHONPATH=str(self.block), PYTHONDONTWRITEBYTECODE='1',
+        self.env.update(BRAINLIFE_ARCHIVE_S5CMD='0', PYTHONPATH=str(self.block), PYTHONDONTWRITEBYTECODE='1',
                         AWS_EC2_METADATA_DISABLED='true',
                         AWS_SHARED_CREDENTIALS_FILE=str(self.root / 'no-credentials'),
                         AWS_CONFIG_FILE=str(self.root / 'no-config'),

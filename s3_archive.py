@@ -1,4 +1,4 @@
-"""Mount-based Zarr detection followed by isolated direct S3 transfers."""
+"""Verified direct S3 archiving for every S3FS datatype."""
 
 import json
 import os
@@ -11,72 +11,15 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
 
-MARKERS = {'.zarray', '.zgroup', '.zmetadata', 'zarr.json'}
+MAX_SINGLE_COPY = 5 * 1024**3
 BATCH_SIZE = 10000
 
 
-def is_zarr_dataset(dataset):
-    """Best-effort routing using metadata and the existing mount, never AWS SDKs.
-
-    Unknown or unreadable inputs retain the legacy handler. An explicit Zarr
-    datatype/path can route without a mount; bare S3 prefixes need the mount
-    for detection when their task config supplies no datatype name.
-    """
-    if dataset.get('storage') not in ('s3fs', 's3fs-embargo'):
-        return False
-    datatype = dataset.get('datatype')
-    name = datatype.get('name', '') if isinstance(datatype, dict) else datatype
-    if any('zarr' in str(value or '').lower()
-           for value in (name, dataset.get('datatype_name'))):
-        return True
-    root = dataset.get('dir', '')
-    if is_zarr_name(root):
-        return True
-    if root.startswith('s3://'):
-        # Match the existing archive.py remapping exactly for inspection only.
-        root = os.path.join(os.environ.get('BRAINLIFE_ARCHIVE_s3fs', '/mnt/s3fs'),
-                            root.split('/', 3)[-1])
-    definitions = dataset.get('files')
-    paths = []
-    if definitions is None:
-        paths.append(root)
-    else:
-        for item in definitions:
-            target = item.get('filename', item.get('dirname', ''))
-            source = (dataset.get('files_override') or {}).get(item.get('id'), target)
-            if is_zarr_name(target) or is_zarr_name(source):
-                return True
-            paths.append(os.path.join(root, source))
-            if target == '.':
-                break
-    for path in paths:
-        pending = [path]
-        visited = set()
-        while pending:
-            folder = pending.pop()
-            try:
-                stat = os.stat(folder)
-                identity = (stat.st_dev, stat.st_ino)
-                if identity in visited:
-                    continue
-                visited.add(identity)
-                with os.scandir(folder) as entries:
-                    for entry in entries:
-                        if is_zarr_name(entry.name):
-                            return True
-                        if entry.is_dir():
-                            pending.append(entry.path)
-            except OSError:
-                # Detection must not replace legacy missing/optional-file behavior.
-                continue
-    return False
-
-
-def try_archive_zarr(dataset):
-    """Only selected Zarr work gets the isolated AWS SDK dependency path."""
-    if not is_zarr_dataset(dataset):
+def try_archive_s3fs(dataset):
+    """Keep AWS SDK dependencies isolated from the legacy storage handlers."""
+    if dataset.get('storage') not in ('s3fs', 's3fs-embargo') or os.environ.get('BRAINLIFE_ARCHIVE_S5CMD', '1') == '0':
         return None
-    with tempfile.TemporaryDirectory(prefix='archive-zarr-job-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='archive-s3-job-') as temporary:
         config = os.path.join(temporary, 'dataset.json')
         result = os.path.join(temporary, 'result.json')
         with open(config, 'w') as output:
@@ -93,13 +36,8 @@ def try_archive_zarr(dataset):
         with open(result) as output:
             size = json.load(output)['size']
         if type(size) is not int or size < 0:
-            raise RuntimeError('Invalid size from Zarr archive worker')
+            raise RuntimeError('Invalid size from S3FS archive worker')
         return size
-
-
-def is_zarr_name(value):
-    parts = str(value).lower().split('/')
-    return any(p in MARKERS or p.endswith(('.zarr', '.zarr.zip')) for p in parts)
 
 
 def s3_parts(uri):
@@ -107,6 +45,32 @@ def s3_parts(uri):
     if not uri.startswith('s3://') or not bucket or not separator or not key:
         raise ValueError('Expected an S3 URI with a bucket and nonempty key/prefix')
     return bucket, key
+
+
+def resolve_source(source):
+    """Map known mounted S3 sources to their objects; local outputs stay local.
+
+    The mount bucket must be explicit: a destination bucket does not establish
+    which bucket a filesystem mount represents.
+    """
+    if source.startswith('s3://'):
+        s3_parts(source)
+        return source
+    bucket = os.environ.get('BRAINLIFE_ARCHIVE_S3FS_BUCKET')
+    if not bucket:
+        return source
+    path = Path(source).resolve()
+    mounts = {os.environ.get('BRAINLIFE_ARCHIVE_s3fs', '/mnt/s3fs'),
+              os.environ.get('BRAINLIFE_ARCHIVE_embargo', '/mnt/s3fs')}
+    for mount in mounts:
+        try:
+            relative = path.relative_to(Path(mount).resolve())
+        except ValueError:
+            continue
+        if str(relative) == '.':
+            raise ValueError('Refusing to archive an entire S3 mount')
+        return 's3://' + bucket + '/' + relative.as_posix()
+    return source
 
 
 def s3_client():
@@ -158,8 +122,10 @@ def local_entries(path, directory):
         identity = (stat.st_dev, stat.st_ino)
         if identity in ancestors:
             raise ValueError('Directory symlink cycle: ' + str(folder))
+        empty = True
         with os.scandir(folder) as entries:
             for entry in entries:
+                empty = False
                 rel = relative + entry.name
                 if entry.is_dir():
                     yield from walk(Path(entry.path), rel + '/', ancestors | {identity})
@@ -167,6 +133,8 @@ def local_entries(path, directory):
                     yield entry.path, rel, entry.stat().st_size
                 else:
                     raise ValueError('Not a regular file: ' + entry.path)
+        if empty:
+            yield None, relative, 0  # Preserve empty directories as S3 markers.
     yield from walk(path, '', set())
 
 
@@ -185,8 +153,6 @@ def remote_entries(client, uri, directory):
     prefix = key.rstrip('/') + '/'
     found = False
     for obj in objects(client, bucket, prefix):
-        if obj['Key'].endswith('/'):
-            continue
         found = True
         yield 's3://' + bucket + '/' + obj['Key'], obj['Key'][len(prefix):], obj['Size']
     if not found:
@@ -201,23 +167,15 @@ def command_argument(value):
     return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 
-def archive_zarr(dataset):
-    """Return size on successful Zarr transfer, or None for the legacy route."""
+def archive_s3fs(dataset):
+    """Copy exact selected keys, verify their sizes, then remove stale keys."""
     if dataset['storage'] not in ('s3fs', 's3fs-embargo'):
         return None
-    source_root = dataset['dir'].rstrip('/')
-    print('Inspecting archive output for Zarr: ' + source_root, flush=True)
+    source_root = resolve_source(dataset['dir']).rstrip('/')
+    print('Inspecting S3FS archive source: ' + source_root, flush=True)
     remote = source_root.startswith('s3://')
     client = s3_client() if remote else None
-    detected = 'zarr' in str(dataset.get('datatype_name', '')).lower()
-    datatype = dataset.get('datatype')
-    if isinstance(datatype, dict):
-        detected |= 'zarr' in str(datatype.get('name', '')).lower()
-    elif isinstance(datatype, str):
-        detected |= 'zarr' in datatype.lower()
-    detected |= is_zarr_name(source_root)
-
-    with tempfile.TemporaryDirectory(prefix='archive-zarr-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='archive-s3-') as temporary:
         # Keep millions of paths on disk rather than in Python memory.
         with sqlite3.connect(os.path.join(temporary, 'manifest.sqlite')) as manifest:
             manifest.execute('CREATE TABLE files (key TEXT PRIMARY KEY, source TEXT, size INTEGER, seen INTEGER DEFAULT 0)')
@@ -226,37 +184,43 @@ def archive_zarr(dataset):
                 source = source_root + ('/' + selected if selected else '')
                 entries = (remote_entries(client, source, directory) if remote else
                            local_entries(Path(source).absolute(), directory))
+                started = False
                 try:
                     for src, relative, size in entries:
+                        started = True
                         key = '/'.join(p for p in (name, relative) if p)
+                        if (src is None or relative.endswith('/')) and key and not key.endswith('/'):
+                            key += '/'
                         safe_relative(key)
-                        command_argument(src)
+                        if src is not None:
+                            command_argument(src)
                         command_argument(key)
-                        detected |= is_zarr_name(src) or is_zarr_name(key)
                         previous = manifest.execute('SELECT source, size FROM files WHERE key=?', (key,)).fetchone()
                         if previous and previous != (src, size):
                             raise ValueError('Conflicting archive file definitions: ' + key)
                         manifest.execute('INSERT OR IGNORE INTO files(key, source, size) VALUES (?, ?, ?)', (key, src, size))
                 except FileNotFoundError:
-                    if required:
+                    if required or started:
                         raise
                     print('Optional archive source missing: ' + source, flush=True)
-            if not detected:
-                return None
             count, total = manifest.execute('SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files').fetchone()
             if not count:
-                raise ValueError('Refusing to archive an empty Zarr dataset')
+                raise ValueError('Refusing to archive an empty S3FS dataset')
             executable = shutil.which('s5cmd')
             if not executable:
-                raise RuntimeError('Zarr archiving requires s5cmd in the archive container')
+                raise RuntimeError('S3FS archiving requires s5cmd in the archive container')
             storage = dataset.get('storage_config') or {}
             bucket = storage.get('bucket')
             namespace = 'embargoed' if dataset['storage'] == 's3fs-embargo' else 'archive'
+            for field in ('project', 'dataset_id'):
+                value = str(dataset[field])
+                if not value or '/' in value or value in ('.', '..') or '\\' in value:
+                    raise ValueError('Invalid archive ' + field)
             expected = f"{namespace}/{dataset['project']}/{dataset['dataset_id']}/"
             safe_relative(expected)
             prefix = storage.get('prefix', expected)
             if not bucket or '/' in bucket or prefix != expected:
-                raise ValueError('Zarr archive requires a bucket and the canonical dataset-scoped storage prefix')
+                raise ValueError('S3FS archive requires a bucket and the canonical dataset-scoped storage prefix')
             destination = f's3://{bucket}/{prefix}'
             command_argument(destination)
             if remote:
@@ -264,14 +228,12 @@ def archive_zarr(dataset):
                 if bucket == src_bucket and (prefix.startswith(src_key.rstrip('/') + '/') or
                                              (src_key.rstrip('/') + '/').startswith(prefix)):
                     raise ValueError('Source and archive prefixes must not overlap')
-                if manifest.execute('SELECT 1 FROM files WHERE size > ? LIMIT 1', (5 * 1024**3,)).fetchone():
-                    raise ValueError('s5cmd cannot copy S3 objects larger than 5 GiB; use another transfer route')
             client = client or s3_client()
-            workers = int(os.environ.get('BRAINLIFE_ARCHIVE_S5CMD_WORKERS', '64'))
+            workers = int(os.environ.get('BRAINLIFE_ARCHIVE_S5CMD_WORKERS', '64' if remote else '8'))
             if workers < 1:
                 raise ValueError('BRAINLIFE_ARCHIVE_S5CMD_WORKERS must be positive')
-            print(f'Zarr s5cmd archive: {count} files, {total} bytes -> {destination}', flush=True)
-            cursor = manifest.execute('SELECT key, source FROM files ORDER BY key')
+            print(f'S3FS s5cmd archive: {count} objects, {total} bytes -> {destination}', flush=True)
+            cursor = manifest.execute('SELECT key, source, size FROM files ORDER BY key')
             completed = 0
             while True:
                 batch = cursor.fetchmany(BATCH_SIZE)
@@ -281,29 +243,40 @@ def archive_zarr(dataset):
                 sdk_copies = []
                 command_count = 0
                 with open(commands, 'w') as output:
-                    for key, src in batch:
-                        if remote and ' ' in src:
+                    for key, src, size in batch:
+                        if src is None:
+                            client.put_object(Bucket=bucket, Key=prefix + key, Body=b'')
+                            continue
+                        if remote and (' ' in src or src.endswith('/') or size > MAX_SINGLE_COPY):
                             # v2.3.0 QueryEscape encodes spaces as + in CopySource;
                             # some S3 endpoints interpret those as literal pluses.
                             # The SDK encodes CopySource correctly for these keys.
-                            sdk_copies.append((key, src))
+                            sdk_copies.append((key, src, size))
                             continue
-                        output.write('cp --raw ' + command_argument(src) + ' ' + command_argument(destination + key) + '\n')
+                        output.write('cp --raw --concurrency 2 --part-size 16 ' + command_argument(src) + ' ' + command_argument(destination + key) + '\n')
                         command_count += 1
                 if command_count:
                     subprocess.run([executable, '--numworkers', str(workers), '--log', 'error', 'run', commands], check=True)
                 if sdk_copies:
-                    print(f'Copying {len(sdk_copies)} S3 keys containing spaces with SDK encoding', flush=True)
+                    print(f'Copying {len(sdk_copies)} S3 objects with SDK multipart/encoding support', flush=True)
+                    from boto3.s3.transfer import TransferConfig
+                    transfer_config = TransferConfig(multipart_threshold=MAX_SINGLE_COPY,
+                                                     multipart_chunksize=128 * 1024**2,
+                                                     max_concurrency=4)
                     def copy_with_sdk(item):
-                        key, src = item
+                        key, src, size = item
                         src_bucket, src_key = s3_parts(src)
-                        client.copy_object(Bucket=bucket, Key=prefix + key,
-                                           CopySource={'Bucket': src_bucket, 'Key': src_key})
-                    with ThreadPoolExecutor(max_workers=workers) as executor:
+                        copy_source = {'Bucket': src_bucket, 'Key': src_key}
+                        if size > MAX_SINGLE_COPY:
+                            client.copy(copy_source, bucket, prefix + key, Config=transfer_config)
+                        else:
+                            client.copy_object(Bucket=bucket, Key=prefix + key,
+                                               CopySource=copy_source)
+                    with ThreadPoolExecutor(max_workers=min(workers, 4)) as executor:
                         for _ in executor.map(copy_with_sdk, sdk_copies):
                             pass
                 completed += len(batch)
-                print(f'Zarr s5cmd copied {completed}/{count} files', flush=True)
+                print(f'S3FS s5cmd copied {completed}/{count} objects', flush=True)
 
             print('Verifying archive object keys and sizes through S3 listing', flush=True)
             for obj in objects(client, bucket, prefix):
@@ -327,12 +300,12 @@ def archive_zarr(dataset):
                 response = client.delete_objects(Bucket=bucket, Delete={'Objects': [{'Key': row[0]} for row in batch], 'Quiet': True})
                 if response.get('Errors'):
                     raise RuntimeError('Failed to remove stale archive objects')
-            print(f'Zarr archive complete: {count} files, {total} bytes', flush=True)
+            print(f'S3FS archive complete: {count} objects, {total} bytes', flush=True)
             return total
 
 
 if __name__ == '__main__':
     with open(sys.argv[1]) as config:
-        size = archive_zarr(json.load(config))
+        size = archive_s3fs(json.load(config))
     with open(sys.argv[2], 'w') as output:
         json.dump({'size': size}, output)

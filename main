@@ -8,5 +8,7 @@
 set -ex
 
 export PYTHONUNBUFFERED=1
-timeout 3600 stdbuf -o0 singularity exec docker://brainlife/archive:zarr-s5cmd-v2 ./archive.py
+# Explicit mapping of this resource's S3FS mount for server-side source copies.
+export BRAINLIFE_ARCHIVE_S3FS_BUCKET="${BRAINLIFE_ARCHIVE_S3FS_BUCKET:-brainlife}"
+timeout 3600 stdbuf -o0 singularity exec docker://brainlife/archive:s3fs-s5cmd-v1 ./archive.py
 echo "done"

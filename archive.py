@@ -9,7 +9,7 @@ import base64
 import requests
 from pathlib import Path
 from dateutil import parser
-from zarr_archive import try_archive_zarr
+from s3_archive import try_archive_s3fs
 
 with open("config.json") as config_json:
     config = json.load(config_json)
@@ -420,12 +420,12 @@ for dataset in config["datasets"]:
 
     storage=dataset["storage"]
 
-    # Detect Zarr before remapping S3 inputs to the filesystem mount.
+    # Route all S3FS datatypes before remapping S3 inputs to the mount.
     # Direct S3 transfers bypass S3FS and report success only after verification.
     dataset.setdefault("dataset_id", dataset_id)
-    zarr_size = try_archive_zarr(dataset)
-    if zarr_size is not None:
-        product[dataset_id] = {"size": zarr_size}
+    s3_size = try_archive_s3fs(dataset)
+    if s3_size is not None:
+        product[dataset_id] = {"size": s3_size}
         continue
 
     # If dir is an S3 URI (e.g. from a Batch task), remap to the local S3 mount path.
