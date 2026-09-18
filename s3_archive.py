@@ -1,5 +1,7 @@
 """Verified direct S3 archiving for every S3FS datatype."""
 
+from archive_errors import ArchiveFailure, MissingOutput, explain, save_details
+
 import json
 import os
 import shutil
@@ -32,7 +34,15 @@ def try_archive_s3fs(dataset):
             environment['PYTHONPATH'] = sdk
             command.append('-S')
         command.extend([os.path.abspath(__file__), config, result])
-        subprocess.run(command, env=environment, check=True)
+        try:
+            subprocess.run(command, env=environment, check=True)
+        except subprocess.CalledProcessError:
+            try:
+                with open(result) as output:
+                    message = json.load(output)['error']
+            except (OSError, ValueError, KeyError, TypeError):
+                message = explain(RuntimeError('Archive worker stopped unexpectedly'))
+            raise ArchiveFailure(message)
         with open(result) as output:
             size = json.load(output)['size']
         if type(size) is not int or size < 0:
@@ -199,9 +209,9 @@ def archive_s3fs(dataset):
                         if previous and previous != (src, size):
                             raise ValueError('Conflicting archive file definitions: ' + key)
                         manifest.execute('INSERT OR IGNORE INTO files(key, source, size) VALUES (?, ?, ?)', (key, src, size))
-                except FileNotFoundError:
+                except FileNotFoundError as error:
                     if required or started:
-                        raise
+                        raise MissingOutput(source) from error
                     print('Optional archive source missing: ' + source, flush=True)
             count, total = manifest.execute('SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files').fetchone()
             if not count:
@@ -305,7 +315,13 @@ def archive_s3fs(dataset):
 
 
 if __name__ == '__main__':
-    with open(sys.argv[1]) as config:
-        size = archive_s3fs(json.load(config))
-    with open(sys.argv[2], 'w') as output:
-        json.dump({'size': size}, output)
+    try:
+        with open(sys.argv[1]) as config:
+            size = archive_s3fs(json.load(config))
+        with open(sys.argv[2], 'w') as output:
+            json.dump({'size': size}, output)
+    except Exception as error:
+        save_details(type(error), error, error.__traceback__)
+        with open(sys.argv[2], 'w') as output:
+            json.dump({'error': explain(error)}, output)
+        sys.exit(1)

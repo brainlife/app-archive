@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 
+from archive_errors import install_error_reporting
+install_error_reporting()
+
 import json
 import subprocess
 import errno
