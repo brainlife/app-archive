@@ -7,6 +7,13 @@ from unittest.mock import patch
 import s3_archive as archive
 
 class RoutingTests(unittest.TestCase):
+    def test_zero_size_from_worker_is_not_a_success(self):
+        def worker(args, **kwargs):
+            Path(args[-1]).write_text(json.dumps({'size': 0}))
+        with patch.object(archive.subprocess, 'run', side_effect=worker):
+            with self.assertRaises(archive.EmptyOutput):
+                archive.try_archive_s3fs({'storage': 's3fs', 'dir': 'output'})
+
     def test_all_s3fs_types_start_isolated_worker(self):
         def worker(args, **kwargs):
             Path(args[-1]).write_text(json.dumps({'size': 123}))
