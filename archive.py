@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-from archive_errors import install_error_reporting
+from archive_errors import EmptyOutput, MissingOutput, install_error_reporting
 install_error_reporting()
 
 import json
@@ -12,7 +12,7 @@ import base64
 import requests
 from pathlib import Path
 from dateutil import parser
-from s3_archive import try_archive_s3fs
+from s3_archive import local_entries, selections, try_archive_s3fs
 
 with open("config.json") as config_json:
     config = json.load(config_json)
@@ -21,6 +21,19 @@ product = {}
 # A failed retry must not leave a previous success product behind.
 if os.path.exists('product.json'):
     os.remove('product.json')
+
+def check_local_output(dataset):
+    """Check the selected files before replacing a mounted archive or creating a tar."""
+    root = Path(dataset['dir'])
+    for source, _, directory, required in selections(dataset):
+        path = root / source
+        if not path.exists():
+            if required:
+                raise MissingOutput(path)
+            continue
+        if any(size > 0 for _, _, size in local_entries(path, directory)):
+            return
+    raise EmptyOutput(root)
 
 def handleXNAT(dataset):
     #decrypt xnat secret
@@ -210,6 +223,8 @@ def handleS3FS(dataset):
             except OSError:
                 pass  # Skip files that can't be accessed
     
+    if not total_size:
+        raise EmptyOutput(datadir)
     product[dataset_id] = {"size": total_size}
     print(f"S3FS archive complete. Dataset {dataset_id} size: {total_size} bytes")
 
@@ -305,6 +320,8 @@ def handleS3FSEmbargo(dataset):
             except OSError:
                 pass
 
+    if not total_size:
+        raise EmptyOutput(datadir)
     product[dataset_id] = {"size": total_size}
     print(f"S3FS-Embargo archive complete. Dataset {dataset_id} size: {total_size} bytes")
 
@@ -406,7 +423,7 @@ def handleLocal(dataset, storage):
 
     #archive!
     cmd.extend(files)
-    subprocess.call(cmd)
+    subprocess.run(cmd, check=True)
 
     #get file size 
     product[dataset_id] = {"size":os.path.getsize(tarname)}
@@ -442,7 +459,10 @@ for dataset in config["datasets"]:
     
     if storage == "xnat":
         handleXNAT(dataset)
-    elif storage == "s3fs":
+        continue
+
+    check_local_output(dataset)
+    if storage == "s3fs":
         handleS3FS(dataset)
     elif storage == "s3fs-embargo":
         handleS3FSEmbargo(dataset)

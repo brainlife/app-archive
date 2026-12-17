@@ -210,13 +210,54 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'cycle'):
             archive.archive_s3fs(self.dataset)
 
+    def test_empty_source_does_not_replace_a_previous_archive(self):
+        previous = {('test', 'archive/project/dataset/old.nii'): b'old'}
+        self.s3.data.update(previous)
+        for source in ('empty root', 'nested directories', 'zero byte file'):
+            with self.subTest(source=source):
+                if source == 'nested directories':
+                    (self.root / 'subdir').mkdir()
+                if source == 'zero byte file':
+                    self.write('empty.nii', b'')
+                with self.assertRaises(archive.EmptyOutput):
+                    archive.archive_s3fs(self.dataset)
+                self.assertFalse(self.calls)
+                self.assertEqual(self.s3.data, previous)
+
+    def test_only_selected_files_count_toward_payload(self):
+        self.write('unselected')
+        self.write('actual', b'')
+        self.dataset.update(files=[{'id': 'selected', 'filename': 'selected.nii'}],
+                            files_override={'selected': 'actual'})
+        with self.assertRaises(archive.EmptyOutput):
+            archive.archive_s3fs(self.dataset)
+        self.assertFalse(self.calls)
+        self.assertFalse(self.s3.data)
+
+    def test_remote_markers_and_empty_files_do_not_replace_embargoed_data(self):
+        self.dataset.update(dir='s3://source/tasks/empty', storage='s3fs-embargo')
+        self.dataset['storage_config']['prefix'] = 'embargoed/project/dataset/'
+        self.s3.data.update({('test', 'embargoed/project/dataset/file.nii'): b'original',
+                             ('source', 'tasks/empty/'): b'',
+                             ('source', 'tasks/empty/subdir/'): b'',
+                             ('source', 'tasks/empty/file.nii'): b''})
+        previous = self.s3.data.copy()
+        with self.assertRaises(archive.EmptyOutput):
+            archive.archive_s3fs(self.dataset)
+        self.assertFalse(self.calls)
+        self.assertEqual(self.s3.data, previous)
+
     def test_empty_directory_markers_survive_local_and_remote(self):
         (self.root / 'empty').mkdir()
-        self.assertEqual(archive.archive_s3fs(self.dataset), 0)
+        self.write('image.nii', b'image')
+        self.write('optional.txt', b'')
+        self.assertEqual(archive.archive_s3fs(self.dataset), 5)
         self.assertIn(('test', 'archive/project/dataset/empty/'), self.s3.data)
+        self.assertEqual(self.s3.data['test', 'archive/project/dataset/optional.txt'], b'')
         self.dataset['dir'] = 's3://source/tasks/empty'
         self.s3.data['source', 'tasks/empty/subdir/'] = b''
-        self.assertEqual(archive.archive_s3fs(self.dataset), 0)
+        self.s3.data['source', 'tasks/empty/image.nii'] = b'image'
+        self.assertEqual(archive.archive_s3fs(self.dataset), 5)
         self.assertIn(('test', 'archive/project/dataset/subdir/'), self.s3.data)
 
     def test_renamed_remote_directory_keeps_its_root_marker(self):

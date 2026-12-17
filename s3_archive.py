@@ -1,6 +1,6 @@
 """Verified direct S3 archiving for every S3FS datatype."""
 
-from archive_errors import ArchiveFailure, MissingOutput, explain, save_details
+from archive_errors import ArchiveFailure, EmptyOutput, MissingOutput, explain, save_details
 
 import json
 import os
@@ -47,6 +47,8 @@ def try_archive_s3fs(dataset):
             size = json.load(output)['size']
         if type(size) is not int or size < 0:
             raise RuntimeError('Invalid size from S3FS archive worker')
+        if size == 0:
+            raise EmptyOutput(dataset['dir'])
         return size
 
 
@@ -190,6 +192,7 @@ def archive_s3fs(dataset):
         with sqlite3.connect(os.path.join(temporary, 'manifest.sqlite')) as manifest:
             manifest.execute('CREATE TABLE files (key TEXT PRIMARY KEY, source TEXT, size INTEGER, seen INTEGER DEFAULT 0)')
             manifest.execute('CREATE TABLE stale (key TEXT PRIMARY KEY)')
+            has_data = False
             for selected, name, directory, required in selections(dataset):
                 source = source_root + ('/' + selected if selected else '')
                 entries = (remote_entries(client, source, directory) if remote else
@@ -202,6 +205,9 @@ def archive_s3fs(dataset):
                         if (src is None or (remote and src.endswith('/'))) and key and not key.endswith('/'):
                             key += '/'
                         safe_relative(key)
+                        # Keep empty subdirectories, but never count an S3 directory marker as a file.
+                        if size > 0 and key and not key.endswith('/'):
+                            has_data = True
                         if src is not None:
                             command_argument(src)
                         command_argument(key)
@@ -213,9 +219,9 @@ def archive_s3fs(dataset):
                     if required or started:
                         raise MissingOutput(source) from error
                     print('Optional archive source missing: ' + source, flush=True)
-            count, total = manifest.execute('SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files').fetchone()
-            if not count:
-                raise ValueError('Refusing to archive an empty S3FS dataset')
+            if not has_data:
+                raise EmptyOutput(source_root)
+            count, total = manifest.execute('SELECT COUNT(*), SUM(size) FROM files').fetchone()
             executable = shutil.which('s5cmd')
             if not executable:
                 raise RuntimeError('S3FS archiving requires s5cmd in the archive container')

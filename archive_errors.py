@@ -15,6 +15,10 @@ class MissingOutput(FileNotFoundError):
     pass
 
 
+class EmptyOutput(ValueError):
+    pass
+
+
 def explain(error):
     if isinstance(error, ArchiveFailure):
         return str(error)
@@ -25,6 +29,9 @@ def explain(error):
                    'It was not available for archiving. The app may not have produced it, '
                    'or input staging may have failed. Retrying archiving alone may not help. '
                    'Contact the app maintainer or Brainlife support.')
+    elif isinstance(error, EmptyOutput):
+        message = ('Archiving failed: the selected output is empty. '
+                   'Check that the app produced the expected files and that they are still available.')
     elif isinstance(error, PermissionError) or code in ('AccessDenied', '403', 'InvalidAccessKeyId', 'SignatureDoesNotMatch') or type(error).__name__ in ('NoCredentialsError', 'PartialCredentialsError'):
         message = ('Archiving failed: archive storage or source files could not be accessed. '
                    'Contact Brainlife support to check storage access.')

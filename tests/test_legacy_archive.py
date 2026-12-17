@@ -81,6 +81,25 @@ class LegacyArchiveTests(unittest.TestCase):
         self.dataset['files'] = [{'id': 'missing', 'filename': 'missing', 'required': True}]
         self.run_archive(success=False)
 
+    def test_empty_selection_preserves_existing_mount_and_tar_archives(self):
+        (self.source / 'empty').mkdir()
+        (self.source / 'empty/placeholder').touch()
+        self.dataset.update(files=[{'id': 'folder', 'dirname': 'data'}],
+                            files_override={'folder': 'empty'})
+        for storage, destination in [('s3fs', 'archive/project/dataset/image.nii'),
+                                     ('s3fs-embargo', 'embargoed/project/dataset/image.nii'),
+                                     ('osiris', 'project/dataset.tar')]:
+            with self.subTest(storage=storage):
+                previous = self.mount / destination
+                previous.parent.mkdir(parents=True)
+                previous.write_bytes(b'original')
+                self.dataset['storage'] = storage
+                self.run_archive(success=False)
+                self.assertFalse((self.root / 'product.json').exists())
+                self.assertEqual(previous.read_bytes(), b'original')
+                message = json.loads((self.root / 'archive-error.json').read_text())['message']
+                self.assertIn('selected output is empty', message)
+
     def test_dot_override(self):
         self.dataset.update(files=[{'id': 'root', 'dirname': '.'}],
                             files_override={'root': '.'})

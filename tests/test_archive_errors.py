@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class ErrorTests(unittest.TestCase):
     def test_known_and_unknown_messages(self):
         cases = [(errors.MissingOutput('/private/task/expected'), 'expected output "expected"'),
+                 (errors.EmptyOutput('/private/task/output'), 'selected output is empty'),
                  (PermissionError('secret path'), 'could not be accessed'),
                  (TimeoutError('private endpoint'), 'interrupted or timed out'),
                  (subprocess.CalledProcessError(1, ['secret command']), 'transfer did not complete'),
@@ -33,6 +34,23 @@ class ErrorTests(unittest.TestCase):
         with patch.object(s3_archive.subprocess, 'run', side_effect=subprocess.CalledProcessError(9, ['worker'])):
             with self.assertRaisesRegex(errors.ArchiveFailure, 'failed unexpectedly'):
                 s3_archive.try_archive_s3fs({'storage': 's3fs'})
+
+    def test_empty_output_through_worker_clears_stale_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'output').mkdir()
+            (root / 'config.json').write_text(json.dumps({'datasets': [{
+                'dir': './output', 'storage': 's3fs', 'dataset_id': 'test', 'project': 'test'}]}))
+            (root / 'product.json').write_text('{"stale": true}')
+            run = subprocess.run([sys.executable, str(ROOT / 'archive.py')], cwd=tmp,
+                                 env=dict(os.environ, TASK_ID='task-123', BRAINLIFE_ARCHIVE_S5CMD='1'),
+                                 capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertFalse((root / 'product.json').exists())
+            message = json.loads((root / 'archive-error.json').read_text())['message']
+            self.assertIn('selected output is empty', message)
+            self.assertIn('task-123', message)
+            self.assertNotIn(tmp, message)
 
     def test_actual_missing_output_through_parent_and_worker(self):
         with tempfile.TemporaryDirectory() as tmp:
