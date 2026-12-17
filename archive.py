@@ -23,11 +23,9 @@ if os.path.exists('product.json'):
     os.remove('product.json')
 
 def check_local_output(dataset):
-    """Check the selected files before replacing a mounted archive or creating a tar or zip."""
+    """Check the selected files before replacing a mounted archive or creating a tar."""
     root = Path(dataset['dir'])
-    # XNAT zips the entire source directory, regardless of file mappings.
-    selected = selections({} if dataset['storage'] == 'xnat' else dataset)
-    for source, _, directory, required in selected:
+    for source, _, directory, required in selections(dataset):
         path = root / source
         if not path.exists():
             if required:
@@ -459,10 +457,12 @@ for dataset in config["datasets"]:
         print(f"Remapping S3 URI to mount path: {dataset['dir']} -> {local_path}")
         dataset["dir"] = local_path
     
-    check_local_output(dataset)
     if storage == "xnat":
         handleXNAT(dataset)
-    elif storage == "s3fs":
+        continue
+
+    check_local_output(dataset)
+    if storage == "s3fs":
         handleS3FS(dataset)
     elif storage == "s3fs-embargo":
         handleS3FSEmbargo(dataset)
